@@ -30,6 +30,7 @@ from config import CHUNK_DIR, WORKER_KEY
 from models import get_db
 from services.jobs import get_or_create_job_logger, push_log
 from services.rate_limit import enforce_job_rate_limit
+from services.result_validation import validate_ppr_result_json
 from services.titles import lookup_title
 
 api_bp = Blueprint("api", __name__, url_prefix="/api/worker")
@@ -1007,21 +1008,21 @@ async def complete_result_upload(job_id):
     # Clean up chunk dir
     shutil.rmtree(chunk_dir, ignore_errors=True)
 
-    if operation != "ppr_derive":
-        err = _validate_result_zip(result_path)
-        if err:
-            os.remove(result_path)
-            db = await get_db()
-            try:
-                await db.execute(
-                    "UPDATE jobs SET status = 'failed', error = ? WHERE id = ?",
-                    (err, job_id),
-                )
-                await db.commit()
-            finally:
-                await db.close()
-            push_log(job_id, "ERROR", err)
-            return {"ok": False, "error": err}, 400
+    err = (validate_ppr_result_json(result_path) if operation == "ppr_derive"
+           else _validate_result_zip(result_path))
+    if err:
+        os.remove(result_path)
+        db = await get_db()
+        try:
+            await db.execute(
+                "UPDATE jobs SET status = 'failed', error = ? WHERE id = ?",
+                (err, job_id),
+            )
+            await db.commit()
+        finally:
+            await db.close()
+        push_log(job_id, "ERROR", err)
+        return {"ok": False, "error": err}, 400
 
     # Update job with result path
     db = await get_db()

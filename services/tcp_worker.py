@@ -16,12 +16,15 @@ import logging
 import os
 import struct
 import sys
+import tempfile
+import uuid
 import zipfile
 
 from config import WORKER_KEY
 from models import get_db
 from services.jobs import get_or_create_job_logger, push_log
 from services.rate_limit import enforce_job_rate_limit
+from services.result_validation import validate_ppr_result_json
 
 log = logging.getLogger("tcp_worker")
 log.setLevel(logging.DEBUG)
@@ -258,6 +261,25 @@ def _validate_result_zip(path: str) -> str | None:
     return None
 
 
+async def _mark_result_failed(job_id: str, error: str):
+    db = await get_db()
+    try:
+        await db.execute(
+            "UPDATE jobs SET status = 'failed', result_path = NULL, error = ? WHERE id = ?",
+            (error, job_id),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+    job = get_or_create_job_logger(job_id)
+    if job:
+        job.status = "failed"
+        job.result_path = None
+        job.error = error
+        job.logger._broadcast({"level": "STATUS", "msg": "failed"})
+    push_log(job_id, "ERROR", error)
+
+
 # ── Status/log handlers (reuse existing SSE + DB logic) ────────
 
 
@@ -288,6 +310,17 @@ async def _handle_status(msg: dict, worker_key: str):
 
     if status not in ("running", "done", "failed"):
         return
+
+    if status == "done":
+        db = await get_db()
+        try:
+            cursor = await db.execute("SELECT result_path FROM jobs WHERE id = ?", (job_id,))
+            row = await cursor.fetchone()
+        finally:
+            await db.close()
+        if not row or not row["result_path"] or not os.path.isfile(row["result_path"]):
+            log.warning("Ignoring done without an accepted result for job %s", job_id)
+            return
 
     db = await get_db()
     try:
@@ -337,7 +370,7 @@ async def _handle_status(msg: dict, worker_key: str):
                     (job_id,),
                 )
                 jrow = await cursor.fetchone()
-                if jrow and jrow["result_path"] and jrow["params"]:
+                if jrow and jrow["operation"] != "ppr_derive" and jrow["result_path"] and jrow["params"]:
                     jp = json.loads(jrow["params"])
                     rp = jrow["result_path"]
                     if not jp.get("title_id") and os.path.exists(rp):
@@ -379,31 +412,57 @@ async def _handle_result_upload(worker: TCPWorker, msg: dict):
     """Receive result file from worker."""
     job_id = msg.get("job_id", "")
     size = msg.get("size", 0)
+    try:
+        if not isinstance(job_id, str) or str(uuid.UUID(job_id)) != job_id:
+            raise ValueError
+    except (ValueError, AttributeError):
+        await send_msg(worker.writer, {"type": "result_ack", "ok": False, "error": "Invalid job ID"})
+        raise ConnectionError("Invalid result job ID")
+
+    db = await get_db()
+    try:
+        cursor = await db.execute("SELECT operation FROM jobs WHERE id = ?", (job_id,))
+        row = await cursor.fetchone()
+    finally:
+        await db.close()
+    if not row:
+        await send_msg(worker.writer, {"type": "result_ack", "ok": False, "error": "Job not found"})
+        raise ConnectionError("Result job not found")
+    operation = row["operation"]
+    if type(size) is not int or size <= 0 or (operation == "ppr_derive" and size > 4096):
+        await _mark_result_failed(job_id, "Invalid result size")
+        await send_msg(worker.writer, {"type": "result_ack", "ok": False, "error": "Invalid result size"})
+        raise ConnectionError("Invalid result size")
 
     result_dir = os.path.join("workspace", "results")
     os.makedirs(result_dir, exist_ok=True)
-    result_path = os.path.join(result_dir, f"{job_id}.zip")
+    extension = "json" if operation == "ppr_derive" else "zip"
+    result_path = os.path.join(result_dir, f"{job_id}.{extension}")
+    staging_fd, staging_path = tempfile.mkstemp(prefix=f"{job_id}.", suffix=".part", dir=result_dir)
+    try:
+        os.fchmod(staging_fd, 0o644)
+    except OSError:
+        os.unlink(staging_path)
+        raise
+    finally:
+        os.close(staging_fd)
+    try:
+        await recv_file_data(worker.reader, staging_path, size)
+    except (asyncio.IncompleteReadError, ConnectionError, OSError):
+        os.unlink(staging_path)
+        err = "Result upload interrupted"
+        await _mark_result_failed(job_id, err)
+        raise
 
-    await recv_file_data(worker.reader, result_path, size)
-
-    # Validate
-    err = _validate_result_zip(result_path)
+    err = (validate_ppr_result_json(staging_path) if operation == "ppr_derive"
+           else _validate_result_zip(staging_path))
     if err:
-        os.remove(result_path)
-        db = await get_db()
-        try:
-            await db.execute(
-                "UPDATE jobs SET status = 'failed', error = ? WHERE id = ?",
-                (err, job_id),
-            )
-            await db.commit()
-        finally:
-            await db.close()
-        push_log(job_id, "ERROR", err)
+        os.unlink(staging_path)
+        await _mark_result_failed(job_id, err)
         await send_msg(worker.writer, {"type": "result_ack", "ok": False, "error": err})
         return
 
-    # Update DB
+    os.replace(staging_path, result_path)
     db = await get_db()
     try:
         await db.execute(
