@@ -21,7 +21,6 @@ import zipfile
 from config import WORKER_KEY
 from models import get_db
 from services.jobs import get_or_create_job_logger, push_log
-from services.rate_limit import enforce_job_rate_limit
 
 log = logging.getLogger("tcp_worker")
 log.setLevel(logging.DEBUG)
@@ -37,6 +36,7 @@ _lock = asyncio.Lock()
 _heartbeat_lock = asyncio.Lock()
 
 HEARTBEAT_INTERVAL = 30  # seconds
+IDLE_WAKE_TIMEOUT = 60  # heartbeat fallback when no notification arrives
 
 
 class TCPWorker:
@@ -149,9 +149,6 @@ async def _update_worker_heartbeat(key: str, platform: str):
 
 async def _get_next_job(platform: str, worker_key: str = "") -> dict | None:
     """Find next queued job for the given platform and atomically claim it."""
-    _, retry_after = await enforce_job_rate_limit(worker_key)
-    if retry_after:
-        return None
     db = await get_db()
     try:
         # Resolve worker_key_id for tracking
@@ -421,6 +418,33 @@ async def _handle_result_upload(worker: TCPWorker, msg: dict):
     await send_msg(worker.writer, {"type": "result_ack", "ok": True})
 
 
+async def _next_job_or_wait(worker: TCPWorker) -> dict | None:
+    """Claim a job or register for a wake without losing a concurrent queue event."""
+    platform = worker.platform
+    async with _lock:
+        # Lookup and registration share the notification lock. A concurrent
+        # queue event is either found here or wakes this registered worker.
+        job = await _get_next_job(platform, worker.worker_key)
+        if job:
+            return job
+        worker.wake_event.clear()
+        if worker not in _idle_workers[platform]:
+            _idle_workers[platform].append(worker)
+
+    try:
+        await _update_worker_heartbeat(worker.worker_key, platform)
+        try:
+            await asyncio.wait_for(worker.wake_event.wait(), timeout=IDLE_WAKE_TIMEOUT)
+        except asyncio.TimeoutError:
+            # Cover queue changes made outside the normal notification path.
+            return await _get_next_job(platform, worker.worker_key)
+        return await _get_next_job(platform, worker.worker_key)
+    finally:
+        async with _lock:
+            if worker in _idle_workers[platform]:
+                _idle_workers[platform].remove(worker)
+
+
 # ── Main client handler ───────────────────────────────────────
 
 
@@ -455,23 +479,7 @@ async def handle_worker(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             msg_type = msg.get("type", "")
 
             if msg_type == "ready":
-                # Try to find a job for this worker
-                job = await _get_next_job(platform, key)
-                if not job:
-                    # No job — add to idle pool and wait for wake
-                    worker.wake_event.clear()
-                    async with _lock:
-                        if worker not in _idle_workers[platform]:
-                            _idle_workers[platform].append(worker)
-                    await _update_worker_heartbeat(key, platform)
-                    # Wait until proactive dispatch wakes us (or timeout for heartbeat)
-                    try:
-                        await asyncio.wait_for(worker.wake_event.wait(), timeout=60)
-                    except asyncio.TimeoutError:
-                        pass  # No wake — send no_job so worker can heartbeat
-                    else:
-                        # Woken up — check for a job now
-                        job = await _get_next_job(platform, key)
+                job = await _next_job_or_wait(worker)
 
                 if job:
                     log.info("Dispatching job %s to %s", job["id"], worker)
@@ -534,16 +542,17 @@ async def handle_worker(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
 # ── Proactive job dispatch ─────────────────────────────────────
 
 
-async def notify_job_available(platform: str):
-    """Called when a new job is queued. Wakes an idle TCP worker to pick it up."""
+async def notify_job_available(platform: str) -> bool:
+    """Wake one idle worker; return whether one was registered."""
     async with _lock:
         workers = _idle_workers.get(platform, [])
         if not workers:
-            return
+            return False
         worker = workers.pop(0)
+        worker.wake_event.set()
 
     log.info("Waking idle worker %s for new %s job", worker, platform)
-    worker.wake_event.set()
+    return True
 
 
 # ── Server startup ─────────────────────────────────────────────
