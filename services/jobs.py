@@ -109,6 +109,7 @@ class Job:
     async def set_status(
         self, status: str, result_path: str | None = None, error: str | None = None
     ):
+        was_queued = self.status == "queued"
         self.status = status
         self.result_path = result_path or self.result_path
         self.error = error or self.error
@@ -121,6 +122,11 @@ class Job:
             await db.commit()
         finally:
             await db.close()
+        if status == "queued" and not was_queued:
+            from services.tcp_worker import notify_job_available
+
+            await notify_job_available(self.params.get("platform", "ps4"),
+                                       self.operation)
 
     async def try_claim(self) -> bool:
         """Atomically transition queued → running. Returns True if we got it,
@@ -168,18 +174,13 @@ async def create_job(
     job.status = status
     _jobs[job_id] = job
 
-    # Notify TCP workers that a job is available
+    # Notify after the queued row is committed. Idle registration and lookup
+    # use the same lock, so no worker can miss this transition.
     if ready:
-        dispatched = False
-        try:
-            from services.tcp_worker import _idle_workers, notify_job_available
+        from services.tcp_worker import notify_job_available
 
-            platform = (params or {}).get("platform", "ps4")
-            if _idle_workers.get(platform):
-                asyncio.ensure_future(notify_job_available(platform))
-                dispatched = True
-        except Exception:
-            pass
+        platform = (params or {}).get("platform", "ps4")
+        dispatched = await notify_job_available(platform, operation)
 
         # Fallback to bridge if no workers and operation is supported
         if not dispatched and operation in ("decrypt", "encrypt"):

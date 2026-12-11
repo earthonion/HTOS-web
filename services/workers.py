@@ -25,8 +25,24 @@ async def _platform_workers_online(column):
 
 
 async def ps5_workers_online():
-    """Any worker that has polled the ps5 queue recently (includes dual workers)."""
-    return await _platform_workers_online("is_ps5_capable")
+    """Any recent PS5 HTTP instance or authenticated TCP worker."""
+    if await _platform_workers_online("is_ps5_capable"):
+        return True
+    try:
+        db = await get_db()
+        try:
+            cursor = await db.execute(
+                "SELECT 1 FROM worker_keys WHERE last_platform = 'ps5' "
+                "AND last_used > datetime('now', '-300 seconds') "
+                "AND is_active = 1 "
+                "AND (suspended_until IS NULL OR suspended_until <= datetime('now')) "
+                "LIMIT 1"
+            )
+            return await cursor.fetchone() is not None
+        finally:
+            await db.close()
+    except Exception:
+        return False
 
 
 async def ps4_workers_online():
