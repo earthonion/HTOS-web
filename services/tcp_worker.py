@@ -47,6 +47,7 @@ class TCPWorker:
         self.worker_key: str = worker_key
         self.addr = writer.get_extra_info("peername")
         self.wake_event: asyncio.Event = asyncio.Event()
+        self.ready_operations: tuple[str, ...] | None = None
 
     def __repr__(self):
         return f"<TCPWorker {self.platform} {self.addr}>"
@@ -147,8 +148,23 @@ async def _update_worker_heartbeat(key: str, platform: str):
 # ── Job queries ────────────────────────────────────────────────
 
 
-async def _get_next_job(platform: str, worker_key: str = "") -> dict | None:
-    """Find next queued job for the given platform and atomically claim it."""
+def _can_run_job(worker_platform: str, job_platform: str | None, operation: str,
+                 operations: tuple[str, ...] | None = None) -> bool:
+    """Match save format to hardware and the worker's current ready slot."""
+    if operations is not None and operation not in operations:
+        return False
+    if job_platform in (None, "unknown"):
+        return worker_platform == "ps4" and operation not in (
+            "decrypt", "encrypt", "resign", "createsave")
+    return job_platform == worker_platform or (
+        worker_platform == "ps5" and job_platform == "ps4" and
+        operation == "decrypt"
+    )
+
+
+async def _get_next_job(platform: str, worker_key: str = "",
+                        operations: tuple[str, ...] | None = None) -> dict | None:
+    """Find the oldest job this worker can run and atomically claim it."""
     db = await get_db()
     try:
         # Resolve worker_key_id for tracking
@@ -163,15 +179,13 @@ async def _get_next_job(platform: str, worker_key: str = "") -> dict | None:
 
         cursor = await db.execute(
             "SELECT id, user_id, operation, params FROM jobs "
-            "WHERE status = 'queued' ORDER BY created_at ASC LIMIT 20"
+            "WHERE status = 'queued' ORDER BY created_at ASC"
         )
         rows = await cursor.fetchall()
         for row in rows:
             params = json.loads(row["params"]) if row["params"] else {}
-            job_platform = params.get("platform", "ps4")
-            if job_platform == "unknown":
-                job_platform = "ps4"
-            if job_platform != platform:
+            if not _can_run_job(platform, params.get("platform"),
+                                row["operation"], operations):
                 continue
             # Atomically claim it
             if wk_id:
@@ -421,10 +435,16 @@ async def _handle_result_upload(worker: TCPWorker, msg: dict):
 async def _next_job_or_wait(worker: TCPWorker) -> dict | None:
     """Claim a job or register for a wake without losing a concurrent queue event."""
     platform = worker.platform
+    async def claim():
+        if worker.ready_operations is None:
+            return await _get_next_job(platform, worker.worker_key)
+        return await _get_next_job(platform, worker.worker_key,
+                                   worker.ready_operations)
+
     async with _lock:
         # Lookup and registration share the notification lock. A concurrent
         # queue event is either found here or wakes this registered worker.
-        job = await _get_next_job(platform, worker.worker_key)
+        job = await claim()
         if job:
             return job
         worker.wake_event.clear()
@@ -437,8 +457,8 @@ async def _next_job_or_wait(worker: TCPWorker) -> dict | None:
             await asyncio.wait_for(worker.wake_event.wait(), timeout=IDLE_WAKE_TIMEOUT)
         except asyncio.TimeoutError:
             # Cover queue changes made outside the normal notification path.
-            return await _get_next_job(platform, worker.worker_key)
-        return await _get_next_job(platform, worker.worker_key)
+            return await claim()
+        return await claim()
     finally:
         async with _lock:
             if worker in _idle_workers[platform]:
@@ -479,6 +499,15 @@ async def handle_worker(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             msg_type = msg.get("type", "")
 
             if msg_type == "ready":
+                advertised = msg.get("operations")
+                if advertised is None:
+                    worker.ready_operations = None
+                elif isinstance(advertised, list) and all(
+                    isinstance(op, str) for op in advertised
+                ):
+                    worker.ready_operations = tuple(advertised)
+                else:
+                    worker.ready_operations = ()
                 job = await _next_job_or_wait(worker)
 
                 if job:
@@ -542,14 +571,28 @@ async def handle_worker(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
 # ── Proactive job dispatch ─────────────────────────────────────
 
 
-async def notify_job_available(platform: str) -> bool:
-    """Wake one idle worker; return whether one was registered."""
+async def notify_job_available(platform: str, operation: str | None = None) -> bool:
+    """Wake an idle worker capable of the newly queued job."""
     async with _lock:
-        workers = _idle_workers.get(platform, [])
-        if not workers:
+        worker = None
+        hardware = (
+            ("ps4", "ps5")
+            if platform == "ps4" and operation == "decrypt"
+            else (platform,)
+        )
+        for console in hardware:
+            workers = _idle_workers.get(console, [])
+            for candidate in workers:
+                if operation is None or _can_run_job(console, platform, operation,
+                                                     candidate.ready_operations):
+                    workers.remove(candidate)
+                    worker = candidate
+                    break
+            if worker:
+                worker.wake_event.set()
+                break
+        if not worker:
             return False
-        worker = workers.pop(0)
-        worker.wake_event.set()
 
     log.info("Waking idle worker %s for new %s job", worker, platform)
     return True

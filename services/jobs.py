@@ -125,7 +125,8 @@ class Job:
         if status == "queued" and not was_queued:
             from services.tcp_worker import notify_job_available
 
-            await notify_job_available(self.params.get("platform", "ps4"))
+            await notify_job_available(self.params.get("platform", "ps4"),
+                                       self.operation)
 
     async def try_claim(self) -> bool:
         """Atomically transition queued → running. Returns True if we got it,
@@ -179,7 +180,7 @@ async def create_job(
         from services.tcp_worker import notify_job_available
 
         platform = (params or {}).get("platform", "ps4")
-        dispatched = await notify_job_available(platform)
+        dispatched = await notify_job_available(platform, operation)
 
         # Fallback to bridge if no workers and operation is supported
         if not dispatched and operation in ("decrypt", "encrypt"):
