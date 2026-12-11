@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -151,6 +152,39 @@ class ResultUploadTests(unittest.IsolatedAsyncioTestCase):
             # The current TCP payload ignores result_ack.ok and may still report done.
             await tcp_worker._handle_status({'job_id': job_id, 'status': 'done'}, '')
             self.assertEqual((await self.row(job_id))['status'], 'failed')
+
+    async def test_done_cannot_revive_failed_job_with_stale_result_path(self):
+        job_id = await self.add_job('ppr_derive')
+        path = Path('workspace/results/stale.json')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(self.ppr_payload())
+        db = await self.get_db()
+        try:
+            await db.execute("UPDATE jobs SET status = 'failed', result_path = ? WHERE id = ?",
+                             (str(path), job_id))
+            await db.commit()
+        finally:
+            await db.close()
+        await tcp_worker._handle_status({'job_id': job_id, 'status': 'done'}, '')
+        self.assertEqual((await self.row(job_id))['status'], 'failed')
+
+    async def test_rejection_between_done_check_and_update_stays_failed(self):
+        job_id = await self.add_job('ppr_derive')
+        writer = await self.upload(job_id, self.ppr_payload())
+        self.assertTrue(writer.ack()['ok'])
+
+        def reject_after_file_check(path):
+            self.assertTrue(Path(path).is_file())
+            with sqlite3.connect(self.db_path) as db:
+                db.execute("UPDATE jobs SET status = 'failed', result_path = NULL "
+                           "WHERE id = ?", (job_id,))
+            return True
+
+        with patch.object(tcp_worker.os.path, 'isfile', side_effect=reject_after_file_check):
+            await tcp_worker._handle_status({'job_id': job_id, 'status': 'done'}, '')
+        row = await self.row(job_id)
+        self.assertEqual(row['status'], 'failed')
+        self.assertIsNone(row['result_path'])
 
     async def test_normal_zip_validation(self):
         good = await self.add_job('encrypt')

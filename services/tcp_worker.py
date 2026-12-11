@@ -338,7 +338,14 @@ async def _handle_status(msg: dict, worker_key: str):
                 fields.append("worker_key_id = ?")
                 values.append(wk_row["id"])
         values.append(job_id)
-        await db.execute(f"UPDATE jobs SET {', '.join(fields)} WHERE id = ?", values)
+        where = "id = ?"
+        if status == "done":
+            # A rejected upload may fail the job after the file check above.
+            # Keep acceptance and completion in the same database predicate.
+            where += " AND result_path IS NOT NULL AND status != 'failed'"
+        cursor = await db.execute(f"UPDATE jobs SET {', '.join(fields)} WHERE {where}", values)
+        if status == "done" and cursor.rowcount == 0:
+            return
         if status == "done" and worker_key:
             await db.execute(
                 "UPDATE worker_keys SET jobs_completed = jobs_completed + 1 "
