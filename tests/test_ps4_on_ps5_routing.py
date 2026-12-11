@@ -92,6 +92,13 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         await self.add_job("ps4-dec", "decrypt", "ps4")
         self.assertEqual((await tcp_worker._get_next_job("ps5"))["id"], "ps4-dec")
 
+    async def test_tcp_search_reaches_eligible_job_after_multiple_batches(self):
+        for index in range(130):
+            await self.add_job(f"ps4-enc-batch-{index}", "encrypt", "ps4")
+        await self.add_job("ps4-dec-last", "decrypt", "ps4")
+        self.assertEqual((await tcp_worker._get_next_job("ps5"))["id"],
+                         "ps4-dec-last")
+
     async def test_http_ps5_claims_ps4_decrypt(self):
         await self.add_job("ps4-dec", "decrypt", "ps4")
         self.assertEqual((await self.http_claim("ps5"))["id"], "ps4-dec")

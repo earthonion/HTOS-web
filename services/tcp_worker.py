@@ -177,36 +177,54 @@ async def _get_next_job(platform: str, worker_key: str = "",
             if wk_row:
                 wk_id = wk_row["id"]
 
-        cursor = await db.execute(
+        if operations is not None and not operations:
+            return None
+        query = (
             "SELECT id, user_id, operation, params FROM jobs "
-            "WHERE status = 'queued' ORDER BY created_at ASC"
+            "WHERE status = 'queued' AND ("
+            "json_extract(params, '$.platform') = ? "
+            "OR (? = 'ps5' AND operation = 'decrypt' "
+            "AND json_extract(params, '$.platform') = 'ps4') "
+            "OR (? = 'ps4' AND "
+            "(json_extract(params, '$.platform') IS NULL "
+            "OR json_extract(params, '$.platform') = 'unknown') "
+            "AND operation NOT IN ('decrypt', 'encrypt', 'resign', 'createsave'))"
+            ")"
         )
-        rows = await cursor.fetchall()
-        for row in rows:
-            params = json.loads(row["params"]) if row["params"] else {}
-            if not _can_run_job(platform, params.get("platform"),
-                                row["operation"], operations):
-                continue
-            # Atomically claim it
-            if wk_id:
-                cursor2 = await db.execute(
-                    "UPDATE jobs SET status = 'running', worker_key_id = ? "
-                    "WHERE id = ? AND status = 'queued'",
-                    (wk_id, row["id"]),
-                )
-            else:
-                cursor2 = await db.execute(
-                    "UPDATE jobs SET status = 'running' WHERE id = ? AND status = 'queued'",
-                    (row["id"],),
-                )
-            if cursor2.rowcount == 0:
-                continue  # someone else grabbed it
-            await db.commit()
-            return {
-                "id": row["id"],
-                "operation": row["operation"],
-                "params": params,
-            }
+        query_params = [platform, platform, platform]
+        if operations is not None:
+            query += " AND operation IN (" + ",".join("?" for _ in operations) + ")"
+            query_params.extend(operations)
+        query += " ORDER BY created_at ASC"
+        cursor = await db.execute(query, query_params)
+        # Stream candidates in bounded batches: a large queue may contain
+        # many jobs for other hardware before the first eligible one.
+        while rows := await cursor.fetchmany(64):
+            for row in rows:
+                params = json.loads(row["params"]) if row["params"] else {}
+                if not _can_run_job(platform, params.get("platform"),
+                                    row["operation"], operations):
+                    continue
+                # Atomically claim it
+                if wk_id:
+                    cursor2 = await db.execute(
+                        "UPDATE jobs SET status = 'running', worker_key_id = ? "
+                        "WHERE id = ? AND status = 'queued'",
+                        (wk_id, row["id"]),
+                    )
+                else:
+                    cursor2 = await db.execute(
+                        "UPDATE jobs SET status = 'running' WHERE id = ? AND status = 'queued'",
+                        (row["id"],),
+                    )
+                if cursor2.rowcount == 0:
+                    continue  # someone else grabbed it
+                await db.commit()
+                return {
+                    "id": row["id"],
+                    "operation": row["operation"],
+                    "params": params,
+                }
         return None
     finally:
         await db.close()
