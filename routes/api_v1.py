@@ -338,6 +338,7 @@ async def get_result(user_id, job_id):
             row["result_path"],
             as_attachment=True,
             attachment_filename=os.path.basename(row["result_path"]),
+            mimetype="application/json" if row["operation"] == "ppr_derive" else "application/zip",
         )
 
     # Delegate byte-streaming to nginx via X-Accel-Redirect. See

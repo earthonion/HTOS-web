@@ -334,7 +334,7 @@ async def job_stream(job_id):
     )
 
 
-def _xaccel(path, filename):
+def _xaccel(path, filename, content_type="application/zip"):
     """Return a Response that hands the download off to nginx via
     X-Accel-Redirect. Backing files live under
     /opt/htos/workspace/results/ and are served by the internal
@@ -343,7 +343,7 @@ def _xaccel(path, filename):
 
     resp = Response(b"", status=200)
     resp.headers["X-Accel-Redirect"] = f"/_result_files/{os.path.basename(path)}"
-    resp.headers["Content-Type"] = "application/zip"
+    resp.headers["Content-Type"] = content_type
     resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
     return resp
 
@@ -358,6 +358,13 @@ async def job_download(job_id):
         abort(404)
     if not job.result_path or not os.path.exists(job.result_path):
         abort(404)
+
+    if job.operation == "ppr_derive":
+        if not session.get("is_admin"):
+            avail = _throttle_available_at(job)
+            if avail and avail > datetime.now(timezone.utc):
+                abort(404)
+        return _xaccel(job.result_path, f"{job_id}.json", "application/json")
 
     # Extract SFO fields from result zip for filename and PS4 structure
     sfo = _extract_sfo_fields_from_zip(job.result_path)
