@@ -96,7 +96,7 @@
             </div>
             <div class="nav-workers">
                 {% if workers_online > 0 %}
-                <span style="color: var(--green);">&#9679;</span> PS4: {{ ps4_workers }}, PS5: {{ ps5_workers }}
+                <span style="color: var(--green);">&#9679;</span> <span title="Console types; PS5 workers can also decrypt PS4 saves">PS4 consoles: {{ ps4_workers }}, PS5 consoles: {{ ps5_workers }}</span>
                 {% else %}
                 <span style="color: var(--red);">&#9679;</span> No workers online
                 {% endif %}

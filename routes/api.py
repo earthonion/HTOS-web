@@ -474,8 +474,8 @@ async def next_job():
         # and flip it to 'running' in a single UPDATE. Prevents two workers
         # from grabbing the same job when they poll simultaneously. Also stamps
         # started_at and worker identity so the stale-requeue guard can't
-        # immediately reclaim it. Platform match: exact worker_platform, OR
-        # NULL/unknown (legacy = ps4).
+        # immediately reclaim it. PS5 hardware can also decrypt PS4 saves;
+        # PS4 hardware must never receive PS5 saves.
         legacy_ok = 1 if worker_platform == "ps4" else 0
         cursor = await db.execute(
             """
@@ -486,7 +486,6 @@ async def next_job():
             WHERE id = (
                 SELECT id FROM jobs
                 WHERE status = 'queued'
-                  AND (? != 'ps5' OR operation NOT IN ('decrypt', 'encrypt', 'resign', 'createsave'))
                   AND (? != 'ps4' OR operation NOT IN ('decrypt', 'encrypt', 'resign', 'createsave')
                        OR json_extract(params, '$.platform') NOT IN ('ps5', 'unknown'))
                   AND (
@@ -495,6 +494,8 @@ async def next_job():
                   )
                   AND (
                     json_extract(params, '$.platform') = ?
+                    OR (? = 'ps5' AND operation = 'decrypt'
+                        AND json_extract(params, '$.platform') = 'ps4')
                     OR (? = 1 AND json_extract(params, '$.platform') = 'unknown')
                     OR (? = 1 AND (
                         json_extract(params, '$.platform') IS NULL
@@ -509,8 +510,8 @@ async def next_job():
                 claim_key_id,
                 claim_instance_id,
                 worker_platform,
-                worker_platform,
                 claim_key_id,
+                worker_platform,
                 worker_platform,
                 worker_platform,
                 legacy_ok,

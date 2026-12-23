@@ -228,14 +228,13 @@ def create_app():
         try:
             db = await get_db()
             try:
-                # Count online INSTANCES via the sticky capability flags. A
-                # dual-platform PS5 worker (which alternates ps4/ps5 polls)
-                # counts in BOTH ps4 and ps5 totals — its is_ps5_capable and
-                # is_ps4_capable flags both stay set across polls.
+                # Show physical console types. HTTP PS5 workers can poll both
+                # queues, but each instance belongs in only one total.
                 cursor = await db.execute(
                     "SELECT "
                     "  SUM(CASE WHEN wi.is_ps5_capable = 1 THEN 1 ELSE 0 END) AS ps5, "
-                    "  SUM(CASE WHEN wi.is_ps4_capable = 1 THEN 1 ELSE 0 END) AS ps4 "
+                    "  SUM(CASE WHEN wi.is_ps4_capable = 1 AND wi.is_ps5_capable = 0 "
+                    "THEN 1 ELSE 0 END) AS ps4 "
                     "FROM worker_instances wi "
                     "JOIN worker_keys wk ON wk.id = wi.worker_key_id "
                     "WHERE wi.last_seen > datetime('now', '-300 seconds') "
